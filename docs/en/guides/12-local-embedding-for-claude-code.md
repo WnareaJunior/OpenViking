@@ -102,7 +102,26 @@ openviking-server
 curl http://localhost:1933/health
 ```
 
-Keep the server running while you use Claude Code (or register it as a login service — see the deployment guide).
+### Keep the server always on (recommended)
+
+Register the server as a user service so it starts at login and restarts if it exits:
+
+```bash
+openviking-server service install    # macOS launchd agent / Linux systemd user unit
+openviking-server service status     # registered? running?
+openviking-server service uninstall  # remove it again
+```
+
+On macOS this writes `~/Library/LaunchAgents/ai.openviking.server.plist` (`RunAtLoad` + `KeepAlive`); on Linux, `~/.config/systemd/user/openviking-server.service` (`Restart=on-failure`; run `loginctl enable-linger` if you want it alive while logged out). Windows: the command prints manual instructions.
+
+Even without the service, the Claude Code plugin's `SessionStart` hook health-checks the server and **lazy-starts it** if it's down (a lockfile under `~/.openviking/` prevents concurrent sessions from double-spawning). The service is still preferred — the lazy start adds a few seconds to the first session after boot.
+
+**Manual verification (after installing the service):**
+
+1. Reboot the machine.
+2. `openviking-server service status` → should report **running** with no manual start.
+3. `cd` into a project and start `claude`; ask something that triggers recall — it should work immediately.
+4. `openviking-server doctor` → the `Service` and `Daemon` checks report the running agent and its idle memory/CPU footprint. With Ollama, models unload after ~5 idle minutes (`keep_alive`), so RAM at rest stays low.
 
 ## Step 4 — Install the Claude Code plugin
 
