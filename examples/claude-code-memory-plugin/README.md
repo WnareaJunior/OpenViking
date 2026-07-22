@@ -197,6 +197,42 @@ The first session automatically prepares the Node runtime for the MCP adapter. B
 `${CLAUDE_PLUGIN_DATA}/runtime`, and falls back to `~/.openviking/claude-code-memory-plugin/runtime`
 if Claude does not inject `CLAUDE_PLUGIN_DATA`. No manual `npm install` is required after marketplace install.
 
+### 6. (Recommended) Isolate this project's memory with `/ov-init`
+
+By default every project on the machine shares one memory namespace (the legacy
+`claude-code` agent id) — this is unchanged from earlier versions and requires no action.
+
+To give a project its own private memory namespace, run inside it:
+
+```
+/ov-init
+```
+
+This confirms the current directory, asks for an optional display name, and writes a
+small `.ovproject` marker (`{ projectId, name, createdAt }`) at that directory. From
+then on, this plugin's hooks and MCP server resolve an agent id of
+`cc-<slug(name)>-<projectId>` for any session started under that directory (or any
+subdirectory — the nearest marker wins), instead of the shared `claude-code` id.
+
+Notes:
+
+- **Monorepos**: run `/ov-init` inside the specific package folder you want isolated,
+  not the monorepo root. Nested markers are supported; the nearest one wins.
+- **`.ovproject` is never committed.** It's added to `.git/info/exclude` (a per-clone,
+  local-only ignore — your team's `.gitignore` is never touched), so fresh clones and
+  additional worktrees each run `/ov-init` once.
+- **Nothing is re-embedded, re-indexed, or scanned.** `/ov-init` only writes one marker
+  file and one `~/.openviking/projects.json` registry entry — it's effectively instant.
+  Memories previously captured under the shared `claude-code` namespace won't show up
+  under the new project namespace (they're not deleted — just under a different id);
+  user-scope memories (preferences) still follow you across every project.
+- **Escape hatch**: setting `claude_code.agentId` in `ov.conf` overrides per-project
+  resolution entirely and pins one agent id machine-wide, exactly like before this
+  feature existed.
+- If you never run `/ov-init` in a project, nothing changes — you'll see a one-line
+  reminder in context at session start, but recall/capture keep using the shared
+  `claude-code` namespace.
+
 ## Configuration
 
 Uses the same `~/.openviking/ov.conf` as the OpenViking server and OpenClaw plugin.
@@ -217,7 +253,7 @@ export OPENVIKING_CONFIG_FILE="~/custom/path/ov.conf"
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `agentId` | `claude-code` | Agent identity for memory isolation |
+| `agentId` | _(none)_ | Machine-wide override that pins the agent identity, disabling per-project isolation (see `/ov-init` above). Resolution order: this override → nearest `.ovproject` marker → legacy `claude-code` |
 | `timeoutMs` | `15000` | HTTP request timeout for recall/general requests (ms) |
 | `autoRecall` | `true` | Enable auto-recall on every user prompt |
 | `recallLimit` | `6` | Max memories to inject per turn |
@@ -266,12 +302,16 @@ The plugin keeps its runtime npm dependencies in a dedicated runtime directory:
 claude-code-memory-plugin/
 ├── .claude-plugin/
 │   └── plugin.json              # Plugin manifest
+├── commands/
+│   └── ov-init.md               # /ov-init slash command
 ├── hooks/
 │   └── hooks.json               # SessionStart + UserPromptSubmit + Stop hooks
 ├── scripts/
 │   ├── config.mjs               # Shared config loader
+│   ├── project-marker.mjs       # Per-project agentId resolver (.ovproject markers)
+│   ├── project-init.mjs         # /ov-init backing script
 │   ├── runtime-common.mjs       # Shared runtime paths + install state helpers
-│   ├── bootstrap-runtime.mjs    # SessionStart installer for runtime deps
+│   ├── bootstrap-runtime.mjs    # SessionStart installer for runtime deps + /ov-init nudge
 │   ├── start-memory-server.mjs  # Launches MCP server from plugin data runtime
 │   ├── auto-recall.mjs          # Auto-recall hook script
 │   └── auto-capture.mjs         # Auto-capture hook script
@@ -279,9 +319,11 @@ claude-code-memory-plugin/
 │   └── memory-server.js         # Compiled MCP server
 ├── src/
 │   └── memory-server.ts         # MCP server source
+├── __tests__/                   # vitest unit + integration tests
 ├── .mcp.json                    # MCP server definition
 ├── package.json
 ├── tsconfig.json
+├── vitest.config.ts
 └── README.md
 ```
 

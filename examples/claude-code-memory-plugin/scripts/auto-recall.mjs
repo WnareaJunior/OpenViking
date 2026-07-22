@@ -11,6 +11,7 @@
  */
 
 import { loadConfig } from "./config.mjs";
+import { resolveAgentId } from "./project-marker.mjs";
 import { createLogger } from "./debug-log.mjs";
 
 const cfg = loadConfig();
@@ -270,10 +271,23 @@ async function main() {
   }
 
   const userPrompt = (input.prompt || "").trim();
+
+  // Re-resolve the agentId from the session's actual cwd (hook stdin), not
+  // this process's own cwd — shared with auto-capture.mjs so capture and
+  // recall always agree on the namespace (explaining/v1-agent-handoff.md,
+  // locked decision 7).
+  if (typeof input.cwd === "string" && input.cwd.trim()) {
+    const resolved = resolveAgentId({ cwd: input.cwd, ovConfOverride: cfg.agentIdOverride });
+    cfg.agentId = resolved.agentId;
+    cfg.agentIdSource = resolved.source;
+  }
+
   log("start", {
     query: userPrompt.slice(0, 200),
     queryLength: userPrompt.length,
     config: { recallLimit: cfg.recallLimit, scoreThreshold: cfg.scoreThreshold },
+    agentId: cfg.agentId,
+    agentIdSource: cfg.agentIdSource,
   });
 
   if (!userPrompt || userPrompt.length < cfg.minQueryLength) {

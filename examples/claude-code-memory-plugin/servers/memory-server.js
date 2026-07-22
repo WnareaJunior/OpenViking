@@ -18,9 +18,9 @@ import { createHash } from "node:crypto";
 // Env var: OPENVIKING_CONFIG_FILE (default: ~/.openviking/ov.conf)
 // Plugin-specific overrides go in the optional "claude_code" section.
 // ---------------------------------------------------------------------------
-import { readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve as resolvePath } from "node:path";
+import { dirname, join, parse as parsePath, resolve as resolvePath } from "node:path";
 function loadOvConf() {
     const defaultPath = join(homedir(), ".openviking", "ov.conf");
     const configPath = resolvePath((process.env.OPENVIKING_CONFIG_FILE || defaultPath).replace(/^~/, homedir()));
@@ -51,15 +51,118 @@ function str(val, fallback) {
         return val.trim();
     return fallback;
 }
+// ---------------------------------------------------------------------------
+// Per-project memory namespace resolution.
+//
+// Mirrors scripts/project-marker.mjs (kept as a separate, trivially-small
+// implementation rather than shared — the MCP server resolves once at
+// startup from process.cwd(), while hooks resolve per invocation from the
+// hook's stdin `cwd`). See explaining/v1-agent-handoff.md, locked decision 4.
+// ---------------------------------------------------------------------------
+const MARKER_FILENAME = ".ovproject";
+const LEGACY_AGENT_ID = "claude-code";
+function isDebugEnabled() {
+    if (process.env.OPENVIKING_DEBUG === "1")
+        return true;
+    try {
+        const configPath = (process.env.OPENVIKING_CONFIG_FILE || join(homedir(), ".openviking", "ov.conf"))
+            .replace(/^~/, homedir());
+        const parsed = JSON.parse(readFileSync(configPath, "utf-8"));
+        const cc = parsed?.claude_code;
+        return cc?.debug === true;
+    }
+    catch {
+        return false;
+    }
+}
+function warn(stage, err) {
+    if (!isDebugEnabled())
+        return;
+    const logPath = process.env.OPENVIKING_DEBUG_LOG || join(homedir(), ".openviking", "logs", "cc-hooks.log");
+    try {
+        mkdirSync(dirname(logPath), { recursive: true });
+        const line = JSON.stringify({
+            ts: new Date().toISOString(),
+            hook: "project-marker",
+            stage,
+            error: err instanceof Error ? { message: err.message } : String(err),
+        });
+        appendFileSync(logPath, line + "\n");
+    }
+    catch { /* never crash the server over a logging failure */ }
+}
+function findNearestMarker(startDir) {
+    let dir = resolvePath(startDir || ".");
+    const { root } = parsePath(dir);
+    while (true) {
+        if (existsSync(join(dir, MARKER_FILENAME)))
+            return dir;
+        if (dir === root)
+            return null;
+        const parent = dirname(dir);
+        if (parent === dir)
+            return null;
+        dir = parent;
+    }
+}
+function readMarker(dir) {
+    const filePath = join(dir, MARKER_FILENAME);
+    if (!existsSync(filePath))
+        return null;
+    try {
+        const raw = readFileSync(filePath, "utf-8");
+        const data = JSON.parse(raw);
+        if (!data || typeof data !== "object")
+            throw new Error("marker is not a JSON object");
+        if (typeof data.projectId !== "string" || !data.projectId.trim()) {
+            throw new Error("marker missing projectId");
+        }
+        if (typeof data.name !== "string" || !data.name.trim()) {
+            throw new Error("marker missing name");
+        }
+        return {
+            projectId: data.projectId.trim(),
+            name: data.name.trim(),
+            createdAt: typeof data.createdAt === "string" ? data.createdAt : null,
+        };
+    }
+    catch (err) {
+        warn("read_marker_malformed", err);
+        return null;
+    }
+}
+function slugify(name) {
+    const slug = String(name)
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "");
+    return slug || "project";
+}
+function composeAgentId(name, projectId) {
+    return `cc-${slugify(name)}-${projectId}`;
+}
+function resolveAgentId(cwd, ovConfOverride) {
+    const override = (ovConfOverride ?? "").trim();
+    if (override)
+        return override;
+    const markerDir = findNearestMarker(cwd);
+    if (markerDir) {
+        const marker = readMarker(markerDir);
+        if (marker)
+            return composeAgentId(marker.name, marker.projectId);
+    }
+    return LEGACY_AGENT_ID;
+}
 const file = loadOvConf();
 const serverCfg = (file.server ?? {});
 const cc = (file.claude_code ?? {});
 const host = str(serverCfg.host, "127.0.0.1").replace("0.0.0.0", "127.0.0.1");
 const port = Math.floor(num(serverCfg.port, 1933));
+const agentIdOverride = typeof cc.agentId === "string" && cc.agentId.trim() ? cc.agentId.trim() : null;
 const config = {
     baseUrl: `http://${host}:${port}`,
     apiKey: str(serverCfg.root_api_key, ""),
-    agentId: str(cc.agentId, "claude-code"),
+    agentId: resolveAgentId(process.cwd(), agentIdOverride),
     timeoutMs: Math.max(1000, Math.floor(num(cc.timeoutMs, 15000))),
     recallLimit: Math.max(1, Math.floor(num(cc.recallLimit, 6))),
     scoreThreshold: Math.min(1, Math.max(0, num(cc.scoreThreshold, 0.01))),
