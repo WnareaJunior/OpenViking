@@ -104,6 +104,15 @@ The MCP server provides tools for when Claude or the user needs explicit memory 
 
 ## Quick Start
 
+> **Fastest path:** `openviking-server init --profile claude-code --yes` performs steps 1–3
+> automatically (RAM-tiered local models via Ollama, always-on service, config) and prints the
+> step-4 plugin commands. See
+> [Local Embedding Setup for Claude Code](../../docs/en/guides/12-local-embedding-for-claude-code.md).
+> The profile defaults to English-first embedding models (`embeddinggemma:300m` /
+> `snowflake-arctic-embed2`). **Pick your embedding model once** — the vector dimension is baked
+> into the index, and one model serves every project on the machine; switching later means
+> re-embedding stored memories.
+
 ### 1. Install OpenViking
 
 ```bash

@@ -377,6 +377,7 @@ EMBEDDING_PRESETS: list[EmbeddingPreset] = [
     EmbeddingPreset("Qwen3-Embedding 4B", "qwen3-embedding:4b", 1024, "~2.5 GB", 8),
     EmbeddingPreset("Qwen3-Embedding 8B", "qwen3-embedding:8b", 1024, "~4.7 GB", 16),
     EmbeddingPreset("EmbeddingGemma 300M", "embeddinggemma:300m", 768, "~622 MB", 4),
+    EmbeddingPreset("Snowflake Arctic Embed 2", "snowflake-arctic-embed2", 1024, "~1.2 GB", 8),
 ]
 
 VLM_PRESETS: list[VLMPreset] = [
@@ -1190,8 +1191,17 @@ def run_init() -> int:
 
 
 def main() -> int:
-    """Entry point for ``openviking-server init``."""
+    """Entry point for ``openviking-server init``.
+
+    ``--profile`` switches to the non-interactive installer profiles
+    (openviking_cli.profiles); everything else runs the interactive wizard.
+    """
+    argv = sys.argv[2:] if len(sys.argv) > 1 and sys.argv[1] == "init" else sys.argv[1:]
     try:
+        if any(arg == "--profile" or arg.startswith("--profile=") for arg in argv):
+            from openviking_cli.profiles import run_profile
+
+            return run_profile(argv)
         return run_init()
     except KeyboardInterrupt:
         print("\n\n  Setup cancelled.\n")

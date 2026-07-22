@@ -18,6 +18,36 @@ Claude Code
                              └── vlm: ollama/qwen3.5:2b (via litellm)
 ```
 
+## Fast path — one command
+
+If you just want the recommended setup, skip the wizard entirely:
+
+```bash
+curl -fsSL https://openviking.ai/install.sh | sh -s -- --profile claude-code
+```
+
+or, with OpenViking already installed:
+
+```bash
+openviking-server init --profile claude-code --yes        # fully local
+openviking-server init --profile claude-code-hybrid \
+    --vlm-api-key sk-... --yes                            # local embedding + cloud VLM
+openviking-server init --profile claude-code --dry-run    # preview without writing
+```
+
+The profile detects your RAM, pulls the models, writes `~/.openviking/ov.conf`, registers the always-on service, and prints the two `/plugin` commands to finish in Claude Code. Then run `/ov-init` inside each project you want an isolated memory namespace for.
+
+**Profile model defaults** (English-first — unlike the interactive wizard, which recommends Qwen3-Embedding):
+
+| System RAM | Embedding | VLM (`claude-code` only) |
+|---|---|---|
+| ≤ 8 GB | `embeddinggemma:300m` (768d, ~622 MB) | `qwen3.5:2b` |
+| 8–16 GB | `snowflake-arctic-embed2` (1024d, ~1.2 GB) | `qwen3.5:4b` |
+| 16–32 GB | `snowflake-arctic-embed2` (1024d) | `qwen3.5:9b` |
+| ≥ 32 GB | `snowflake-arctic-embed2` (1024d) | `gemma4:e4b` |
+
+Override with `--embedding <ollama-model>` / `--vlm <ollama-model>`. Everything below is the manual path — read on if you want to choose models yourself or understand what the profile does.
+
 ## Prerequisites
 
 - Python 3.10+
