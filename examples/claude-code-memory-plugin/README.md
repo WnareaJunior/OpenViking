@@ -63,11 +63,21 @@ into the plugin source tree.
 4. Runs `npm ci --omit=dev` in that runtime directory
 5. Writes `install-state.json` so later sessions can skip reinstall
 6. MCP launcher can also bootstrap on demand if it starts before `SessionStart`
+7. If the directory has no `.ovproject` and `ov.conf` sets no `agentId`, it adds one line of context suggesting `/ov-init`
+
+### Namespace Resolution (every request, on every surface)
+
+Which memory namespace a request uses is decided by
+`scripts/project-marker.mjs` (mirrored in the MCP server) and sent as the
+`X-OpenViking-Agent` header: `ov.conf` override → nearest `.ovproject` → the
+shared `claude-code` default. Recall and capture deliberately share one
+resolver — if they disagreed, memories would be written where recall never
+looks. See [Per-Project Memory](#per-project-memory).
 
 ### Auto-Recall (transparent, every turn)
 
 1. User submits a message → `UserPromptSubmit` hook fires
-2. `auto-recall.mjs` reads `user_prompt` from stdin
+2. `auto-recall.mjs` reads `user_prompt` and `cwd` from stdin, and resolves the namespace from `cwd`
 3. Calls OpenViking `/api/v1/search/find` for both `viking://user/memories` and `viking://agent/memories`
 4. Ranks results with query-aware scoring (leaf boost, preference boost, temporal boost, lexical overlap)
 5. Reads full content for top-ranked leaf memories
@@ -76,7 +86,7 @@ into the plugin source tree.
 ### Auto-Capture (transparent, on stop)
 
 1. Claude finishes a response → `Stop` hook fires
-2. `auto-capture.mjs` reads `transcript_path` from stdin
+2. `auto-capture.mjs` reads `transcript_path` and `cwd` from stdin, and resolves the namespace from `cwd` — the same resolver auto-recall used
 3. Parses transcript and extracts recent turns, then keeps user turns only by default
 4. Runs capture decision logic (semantic mode or keyword triggers) on the selected user turns
 5. Creates OpenViking temp session → adds message → extracts memories
@@ -88,7 +98,7 @@ The MCP server provides tools for when Claude or the user needs explicit memory 
 - **memory_recall** — manual semantic search
 - **memory_store** — manual memory storage
 - **memory_forget** — delete memories by URI or query
-- **memory_health** — check server status
+- **memory_health** — check server status and report the active memory namespace
 
 ## What's Different from the OpenClaw Plugin?
 
@@ -197,6 +207,98 @@ The first session automatically prepares the Node runtime for the MCP adapter. B
 `${CLAUDE_PLUGIN_DATA}/runtime`, and falls back to `~/.openviking/claude-code-memory-plugin/runtime`
 if Claude does not inject `CLAUDE_PLUGIN_DATA`. No manual `npm install` is required after marketplace install.
 
+### 6. Give the Project Its Own Memory (optional but recommended)
+
+```
+/ov-init
+```
+
+Without this, every project on the machine shares one memory namespace, so a
+memory captured while working on your side project can surface while you are
+working on something else entirely. `/ov-init` confirms the project root with
+you, then gives the project a private namespace.
+
+```
+/ov-status     # which namespace does this directory use, and why?
+```
+
+See [Per-Project Memory](#per-project-memory) below.
+
+## Per-Project Memory
+
+By default the plugin uses one machine-wide memory namespace (`claude-code`).
+Running `/ov-init` in a project switches that project to a private namespace,
+so projects cannot see each other's memories. User-scope memories — your
+preferences, who you are — still follow you everywhere.
+
+### How a namespace is chosen
+
+Every surface (auto-recall, auto-capture, and the MCP tools) resolves the
+namespace the same way, in this order:
+
+| # | Source | Result |
+|---|--------|--------|
+| 1 | `claude_code.agentId` in `ov.conf` | That exact id, machine-wide. Per-project isolation is off — this is the escape hatch. |
+| 2 | Nearest `.ovproject` walking up from the current directory | `cc-<slug>-<projectId>` |
+| 3 | Nothing found | `claude-code` — the legacy shared namespace |
+
+**No marker means exactly the previous behavior.** Existing setups are
+unaffected until someone runs `/ov-init`.
+
+### The `.ovproject` marker
+
+`/ov-init` writes one small file at the project root:
+
+```json
+{ "projectId": "a1b2c3d4e5", "name": "my-app", "createdAt": "2026-01-01T00:00:00.000Z" }
+```
+
+It is an opaque ID card and nothing else — no memories, no preferences, no
+embeddings, no config. All data stays in `~/.openviking`.
+
+- **Not committed.** The init script adds the marker to `.git/info/exclude`, a
+  per-clone ignore file that is itself never committed, so your team's
+  `.gitignore` is left alone. A fresh clone, a new machine, or an extra git
+  worktree runs `/ov-init` once — memories are per-machine and do not travel
+  with the repo.
+- **Monorepos:** nested markers are allowed and the nearest one wins. Run
+  `/ov-init` inside the package folder you want as the memory boundary.
+- **Registry:** each registered project is also recorded in
+  `~/.openviking/projects.json` as a convenience index.
+
+### Nothing is ever re-embedded
+
+`/ov-init` is O(1): one file write, one exclude line, one registry append. It
+never scans, indexes, or re-embeds anything, on any hardware.
+
+The one visible effect is that the new namespace starts **empty**. Memories
+captured in that directory beforehand were stored under the shared namespace,
+are still there, and simply stop surfacing in this project. Nothing is deleted.
+
+### Commands
+
+| Command | What it does |
+|---------|--------------|
+| `/ov-init` | Confirms the project root, then gives the project a private memory namespace |
+| `/ov-status` | Reports the namespace this directory resolves to, why, and whether the server is reachable |
+
+Both are also runnable directly, which is handy for scripting or debugging:
+
+```bash
+node scripts/project-init.mjs --path . --name "My App"   # --force, --json
+node scripts/project-status.mjs --path . --json
+```
+
+### Timing
+
+Auto-recall and auto-capture resolve the namespace per invocation, so they use
+a new marker on the very next message. The MCP tools re-check on a 5-second
+TTL — no Claude Code restart needed after `/ov-init`.
+
+> **Session boundaries.** A Claude Code session belongs to one project. The
+> hooks resolve from the directory each turn reports, so `cd`-ing across a
+> project boundary mid-session changes which namespace subsequent turns use.
+
 ## Configuration
 
 Uses the same `~/.openviking/ov.conf` as the OpenViking server and OpenClaw plugin.
@@ -217,7 +319,7 @@ export OPENVIKING_CONFIG_FILE="~/custom/path/ov.conf"
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `agentId` | `claude-code` | Agent identity for memory isolation |
+| `agentId` | *(unset)* | Machine-wide memory namespace override. When set, it wins over every `.ovproject` marker and turns per-project isolation off. When unset, the namespace comes from the nearest marker, falling back to `claude-code` — see [Per-Project Memory](#per-project-memory) |
 | `timeoutMs` | `15000` | HTTP request timeout for recall/general requests (ms) |
 | `autoRecall` | `true` | Enable auto-recall on every user prompt |
 | `recallLimit` | `6` | Max memories to inject per turn |
@@ -266,10 +368,16 @@ The plugin keeps its runtime npm dependencies in a dedicated runtime directory:
 claude-code-memory-plugin/
 ├── .claude-plugin/
 │   └── plugin.json              # Plugin manifest
+├── commands/
+│   ├── ov-init.md               # /ov-init — register this project
+│   └── ov-status.md             # /ov-status — show the active namespace
 ├── hooks/
 │   └── hooks.json               # SessionStart + UserPromptSubmit + Stop hooks
 ├── scripts/
 │   ├── config.mjs               # Shared config loader
+│   ├── project-marker.mjs       # Shared namespace resolver (.ovproject)
+│   ├── project-init.mjs         # /ov-init implementation
+│   ├── project-status.mjs       # /ov-status implementation
 │   ├── runtime-common.mjs       # Shared runtime paths + install state helpers
 │   ├── bootstrap-runtime.mjs    # SessionStart installer for runtime deps
 │   ├── start-memory-server.mjs  # Launches MCP server from plugin data runtime
@@ -279,11 +387,33 @@ claude-code-memory-plugin/
 │   └── memory-server.js         # Compiled MCP server
 ├── src/
 │   └── memory-server.ts         # MCP server source
+├── __tests__/                   # node:test suites (npm test)
 ├── .mcp.json                    # MCP server definition
 ├── package.json
 ├── tsconfig.json
 └── README.md
 ```
+
+## Development
+
+```bash
+npm install    # runtime + TypeScript
+npm run build  # src/memory-server.ts → servers/memory-server.js
+npm test       # node:test suites
+```
+
+The test suite needs no dependencies and no running OpenViking server — it
+stubs the HTTP API and asserts the `X-OpenViking-Agent` header each surface
+sends, which is what actually selects a memory namespace. `npm test` works
+straight from a clean checkout, before `npm install`.
+
+`servers/memory-server.js` is a build artifact that **is** committed, because
+the marketplace install runs it directly. Rebuild it with `npm run build` in
+the same commit as any `src/memory-server.ts` change.
+
+The namespace resolver exists twice on purpose — `scripts/project-marker.mjs`
+for the hooks, mirrored inside `src/memory-server.ts` for the MCP server, since
+the compiled server ships standalone. Both are small; change them together.
 
 ## Relationship to Claude Code's Built-in Memory
 
@@ -293,7 +423,7 @@ Claude Code has a built-in auto-memory system using `MEMORY.md` files. This plug
 |---------|----------------|-------------------|
 | Storage | Flat markdown files | Vector DB + structured extraction |
 | Search | Loaded into context entirely | Semantic similarity search |
-| Scope | Per-project | Cross-project, cross-session |
+| Scope | Per-project | Cross-session; cross-project by default, per-project after `/ov-init` |
 | Capacity | ~200 lines (context limit) | Unlimited (server-side storage) |
 | Extraction | Manual rules | AI-powered entity extraction |
 
@@ -307,6 +437,10 @@ Claude Code has a built-in auto-memory system using `MEMORY.md` files. This plug
 | Repeated auto-capture of old context | `Stop` hook timed out before incremental state was saved | Keep `captureAssistantTurns=false`, raise the `Stop` hook timeout, and keep `captureTimeoutMs` below that hook timeout |
 | Hook timeout | Server slow / unreachable | Increase the `Stop` hook timeout in `hooks/hooks.json` and tune `claude_code.captureTimeoutMs` in `ov.conf` |
 | Logs too verbose | Detailed recall ranking logs are enabled | Leave `logRankingDetails=false` for normal use and use the debug scripts for one-off inspection |
+| Memories from another project keep surfacing | Both projects share the default namespace | Run `/ov-init` in each project; check with `/ov-status` |
+| Recall is empty right after `/ov-init` | Expected — the new namespace starts empty | Nothing was deleted. Earlier memories are still under the shared namespace; `--force`-free re-runs never touch them |
+| `/ov-init` had no effect | `claude_code.agentId` is set in `ov.conf` and overrides every marker | Run `/ov-status` — it flags a shadowed marker. Remove `agentId` from `ov.conf` |
+| Memories are captured but never recalled | Capture and recall resolved different namespaces | Run `/ov-status` from the same directory; if it disagrees with `/ov-init`'s output, file an issue — this invariant is covered by `npm test` |
 
 ## License
 

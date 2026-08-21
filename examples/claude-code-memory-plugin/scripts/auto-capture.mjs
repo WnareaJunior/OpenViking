@@ -20,8 +20,12 @@ import { tmpdir } from "node:os";
 import { loadConfig } from "./config.mjs";
 import { createLogger } from "./debug-log.mjs";
 
-const cfg = loadConfig();
-const { log, logError } = createLogger("auto-capture");
+// Config is loaded inside main(), once the hook payload has told us which
+// directory this session belongs to — the memory namespace is resolved from
+// that cwd, through the same resolver auto-recall uses.
+let cfg;
+let log = () => {};
+let logError = () => {};
 
 // State directory for incremental tracking
 const STATE_DIR = join(tmpdir(), "openviking-cc-capture-state");
@@ -231,26 +235,35 @@ async function captureToOpenViking(text) {
 // ---------------------------------------------------------------------------
 
 async function main() {
-  if (!cfg.autoCapture) {
-    log("skip", { stage: "init", reason: "autoCapture disabled" });
-    approve();
-    return;
-  }
-
   let input;
   try {
     const chunks = [];
     for await (const chunk of process.stdin) chunks.push(chunk);
     input = JSON.parse(Buffer.concat(chunks).toString());
   } catch {
-    log("skip", { stage: "stdin_parse", reason: "invalid input" });
+    // No payload means no cwd, so fall back to this process's directory just
+    // to get a logger for the diagnostic.
+    try {
+      ({ logError } = createLogger("auto-capture", loadConfig()));
+      logError("stdin_parse", "invalid input");
+    } catch { /* config unreadable too — stay silent rather than crash */ }
+    approve();
+    return;
+  }
+
+  cfg = loadConfig({ cwd: typeof input.cwd === "string" && input.cwd ? input.cwd : process.cwd() });
+  ({ log, logError } = createLogger("auto-capture", cfg));
+  for (const warning of cfg.agentIdWarnings) logError("agent_id", warning);
+
+  if (!cfg.autoCapture) {
+    log("skip", { stage: "init", reason: "autoCapture disabled" });
     approve();
     return;
   }
 
   const transcriptPath = input.transcript_path;
   const sessionId = input.session_id || "unknown";
-  log("start", { sessionId, transcriptPath });
+  log("start", { sessionId, transcriptPath, agentId: cfg.agentId, agentIdSource: cfg.agentIdSource });
 
   // Quick health check
   const health = await fetchJSON("/health");

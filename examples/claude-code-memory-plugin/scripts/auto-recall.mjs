@@ -13,8 +13,12 @@
 import { loadConfig } from "./config.mjs";
 import { createLogger } from "./debug-log.mjs";
 
-const cfg = loadConfig();
-const { log, logError } = createLogger("auto-recall");
+// Config is loaded inside main(), once the hook payload has told us which
+// directory this turn belongs to — the memory namespace is resolved from that
+// cwd. See scripts/project-marker.mjs.
+let cfg;
+let log = () => {};
+let logError = () => {};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -252,19 +256,30 @@ async function readMemoryContent(uri) {
 // ---------------------------------------------------------------------------
 
 async function main() {
-  if (!cfg.autoRecall) {
-    log("skip", { stage: "init", reason: "autoRecall disabled" });
-    approve();
-    return;
-  }
-
   let input;
   try {
     const chunks = [];
     for await (const chunk of process.stdin) chunks.push(chunk);
     input = JSON.parse(Buffer.concat(chunks).toString());
   } catch {
-    log("skip", { stage: "stdin_parse", reason: "invalid input" });
+    // No payload means no cwd, so fall back to this process's directory just
+    // to get a logger for the diagnostic.
+    try {
+      ({ logError } = createLogger("auto-recall", loadConfig()));
+      logError("stdin_parse", "invalid input");
+    } catch { /* config unreadable too — stay silent rather than crash */ }
+    approve();
+    return;
+  }
+
+  // Resolve the namespace from the turn's cwd — the same resolver auto-capture
+  // uses, so recall always searches where capture wrote.
+  cfg = loadConfig({ cwd: typeof input.cwd === "string" && input.cwd ? input.cwd : process.cwd() });
+  ({ log, logError } = createLogger("auto-recall", cfg));
+  for (const warning of cfg.agentIdWarnings) logError("agent_id", warning);
+
+  if (!cfg.autoRecall) {
+    log("skip", { stage: "init", reason: "autoRecall disabled" });
     approve();
     return;
   }
@@ -273,6 +288,8 @@ async function main() {
   log("start", {
     query: userPrompt.slice(0, 200),
     queryLength: userPrompt.length,
+    agentId: cfg.agentId,
+    agentIdSource: cfg.agentIdSource,
     config: { recallLimit: cfg.recallLimit, scoreThreshold: cfg.scoreThreshold },
   });
 

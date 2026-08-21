@@ -1,7 +1,7 @@
 {
   "name": "openviking-memory",
-  "version": "0.1.2",
-  "description": "Long-term semantic memory for Claude Code, powered by OpenViking. Auto-recall relevant memories at session start and capture important information during conversations.",
+  "version": "0.2.0",
+  "description": "Long-term semantic memory for Claude Code, powered by OpenViking. Auto-recall relevant memories at session start, capture important information during conversations, and keep each project's memories private with /ov-init.",
   "author": {
     "name": "OpenViking",
     "url": "https://github.com/volcengine/OpenViking"

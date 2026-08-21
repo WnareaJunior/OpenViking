@@ -44,9 +44,9 @@ type ScopeName = "user" | "agent";
 // Plugin-specific overrides go in the optional "claude_code" section.
 // ---------------------------------------------------------------------------
 
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve as resolvePath } from "node:path";
+import { dirname, join, resolve as resolvePath } from "node:path";
 
 function loadOvConf(): Record<string, unknown> {
   const defaultPath = join(homedir(), ".openviking", "ov.conf");
@@ -79,17 +79,88 @@ function str(val: unknown, fallback: string): string {
   return fallback;
 }
 
+// ---------------------------------------------------------------------------
+// Memory namespace resolution — mirrors scripts/project-marker.mjs.
+//
+// Priority: claude_code.agentId in ov.conf (machine-wide override) → nearest
+// `.ovproject` marker walking up from cwd → legacy shared "claude-code".
+// Keep this in sync with the .mjs resolver the hooks use; both are small on
+// purpose. Resolution is re-run on a short TTL rather than pinned at startup,
+// so a fresh /ov-init takes effect without restarting Claude Code.
+// ---------------------------------------------------------------------------
+
+const MARKER_FILENAME = ".ovproject";
+const LEGACY_AGENT_ID = "claude-code";
+const PROJECT_ID_RE = /^[0-9a-f]{4,64}$/i;
+const IDENTITY_TTL_MS = 5000;
+
+function slugify(name: string): string {
+  const slug = String(name ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32)
+    .replace(/-+$/g, "");
+  return slug || "project";
+}
+
+function findNearestMarker(startDir: string): string | null {
+  let dir: string;
+  try {
+    dir = resolvePath(startDir || ".");
+  } catch {
+    return null;
+  }
+  for (;;) {
+    const markerPath = join(dir, MARKER_FILENAME);
+    try {
+      if (statSync(markerPath).isFile()) return markerPath;
+    } catch { /* keep walking up */ }
+    const parent = dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
+/** A malformed marker is treated as absent — never crash, never mis-namespace. */
+function readMarkerAgentId(markerPath: string): string | null {
+  try {
+    const parsed = JSON.parse(readFileSync(markerPath, "utf-8")) as Record<string, unknown>;
+    const projectId = typeof parsed?.projectId === "string" ? parsed.projectId.trim() : "";
+    if (!PROJECT_ID_RE.test(projectId)) return null;
+    const name = typeof parsed.name === "string" && parsed.name.trim() ? parsed.name.trim() : "project";
+    return `cc-${slugify(name)}-${projectId.toLowerCase()}`;
+  } catch {
+    return null;
+  }
+}
+
+let identityCache: { agentId: string; checkedAt: number } | null = null;
+
+function resolveAgentId(override: string): string {
+  if (override) return override;
+
+  const now = Date.now();
+  if (identityCache && now - identityCache.checkedAt < IDENTITY_TTL_MS) return identityCache.agentId;
+
+  const markerPath = findNearestMarker(process.cwd());
+  const agentId = (markerPath && readMarkerAgentId(markerPath)) || LEGACY_AGENT_ID;
+  identityCache = { agentId, checkedAt: now };
+  return agentId;
+}
+
 const file = loadOvConf();
 const serverCfg = (file.server ?? {}) as Record<string, unknown>;
 const cc = (file.claude_code ?? {}) as Record<string, unknown>;
 
 const host = str(serverCfg.host, "127.0.0.1").replace("0.0.0.0", "127.0.0.1");
 const port = Math.floor(num(serverCfg.port, 1933));
+const agentIdOverride = str(cc.agentId, "");
 
 const config = {
   baseUrl: `http://${host}:${port}`,
   apiKey: str(serverCfg.root_api_key, ""),
-  agentId: str(cc.agentId, "claude-code"),
+  getAgentId: () => resolveAgentId(agentIdOverride),
   timeoutMs: Math.max(1000, Math.floor(num(cc.timeoutMs, 15000))),
   recallLimit: Math.max(1, Math.floor(num(cc.recallLimit, 6))),
   scoreThreshold: Math.min(1, Math.max(0, num(cc.scoreThreshold, 0.01))),
@@ -115,13 +186,15 @@ function isMemoryUri(uri: string): boolean {
 }
 
 class OpenVikingClient {
-  private resolvedSpaceByScope: Partial<Record<ScopeName, string>> = {};
-  private runtimeIdentity: { userId: string; agentId: string } | null = null;
+  // Caches are keyed by namespace: the resolved agentId can change mid-process
+  // (a fresh /ov-init), and space resolution is per-namespace.
+  private resolvedSpaceByScope = new Map<string, string>();
+  private runtimeIdentityByAgent = new Map<string, { userId: string; agentId: string }>();
 
   constructor(
     private readonly baseUrl: string,
     private readonly apiKey: string,
-    private readonly agentId: string,
+    private readonly getAgentId: () => string,
     private readonly timeoutMs: number,
   ) {}
 
@@ -129,9 +202,10 @@ class OpenVikingClient {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
+      const agentId = this.getAgentId();
       const headers = new Headers(init.headers ?? {});
       if (this.apiKey) headers.set("X-API-Key", this.apiKey);
-      if (this.agentId) headers.set("X-OpenViking-Agent", this.agentId);
+      if (agentId) headers.set("X-OpenViking-Agent", agentId);
       if (init.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
 
       const response = await fetch(`${this.baseUrl}${path}`, {
@@ -173,22 +247,27 @@ class OpenVikingClient {
   }
 
   private async getRuntimeIdentity(): Promise<{ userId: string; agentId: string }> {
-    if (this.runtimeIdentity) return this.runtimeIdentity;
-    const fallback = { userId: "default", agentId: this.agentId || "default" };
+    const agentId = this.getAgentId() || "default";
+    const cached = this.runtimeIdentityByAgent.get(agentId);
+    if (cached) return cached;
+
+    const fallback = { userId: "default", agentId };
     try {
       const status = await this.request<{ user?: unknown }>("/api/v1/system/status");
       const userId =
         typeof status.user === "string" && status.user.trim() ? status.user.trim() : "default";
-      this.runtimeIdentity = { userId, agentId: this.agentId || "default" };
-      return this.runtimeIdentity;
+      const identity = { userId, agentId };
+      this.runtimeIdentityByAgent.set(agentId, identity);
+      return identity;
     } catch {
-      this.runtimeIdentity = fallback;
+      this.runtimeIdentityByAgent.set(agentId, fallback);
       return fallback;
     }
   }
 
   private async resolveScopeSpace(scope: ScopeName): Promise<string> {
-    const cached = this.resolvedSpaceByScope[scope];
+    const cacheKey = `${this.getAgentId()}::${scope}`;
+    const cached = this.resolvedSpaceByScope.get(cacheKey);
     if (cached) return cached;
 
     const identity = await this.getRuntimeIdentity();
@@ -205,21 +284,21 @@ class OpenVikingClient {
 
       if (spaces.length > 0) {
         if (spaces.includes(fallbackSpace)) {
-          this.resolvedSpaceByScope[scope] = fallbackSpace;
+          this.resolvedSpaceByScope.set(cacheKey, fallbackSpace);
           return fallbackSpace;
         }
         if (scope === "user" && spaces.includes("default")) {
-          this.resolvedSpaceByScope[scope] = "default";
+          this.resolvedSpaceByScope.set(cacheKey, "default");
           return "default";
         }
         if (spaces.length === 1) {
-          this.resolvedSpaceByScope[scope] = spaces[0]!;
+          this.resolvedSpaceByScope.set(cacheKey, spaces[0]!);
           return spaces[0]!;
         }
       }
     } catch { /* fall through */ }
 
-    this.resolvedSpaceByScope[scope] = fallbackSpace;
+    this.resolvedSpaceByScope.set(cacheKey, fallbackSpace);
     return fallbackSpace;
   }
 
@@ -441,11 +520,11 @@ async function searchBothScopes(
 // MCP Server
 // ---------------------------------------------------------------------------
 
-const client = new OpenVikingClient(config.baseUrl, config.apiKey, config.agentId, config.timeoutMs);
+const client = new OpenVikingClient(config.baseUrl, config.apiKey, config.getAgentId, config.timeoutMs);
 
 const server = new McpServer({
   name: "openviking-memory",
-  version: "0.1.0",
+  version: "0.2.0",
 });
 
 // -- Tool: memory_recall --------------------------------------------------
@@ -614,16 +693,23 @@ server.tool(
 
 server.tool(
   "memory_health",
-  "Check whether the OpenViking memory server is reachable and healthy.",
+  "Check whether the OpenViking memory server is reachable and healthy, and which memory namespace this project uses.",
   {},
   async () => {
     const ok = await client.healthCheck();
+    const agentId = config.getAgentId();
+    const namespace = agentIdOverride
+      ? `namespace "${agentId}" (from claude_code.agentId in ov.conf — machine-wide, shared by all projects)`
+      : agentId === LEGACY_AGENT_ID
+        ? `namespace "${agentId}" (shared — this project has no ${MARKER_FILENAME}; run /ov-init to give it private memories)`
+        : `namespace "${agentId}" (private to this project)`;
+
     return {
       content: [{
         type: "text" as const,
         text: ok
-          ? `OpenViking is healthy (${config.baseUrl})`
-          : `OpenViking is unreachable at ${config.baseUrl}. Please check if the server is running.`,
+          ? `OpenViking is healthy (${config.baseUrl}), using ${namespace}`
+          : `OpenViking is unreachable at ${config.baseUrl}. Please check if the server is running. Configured to use ${namespace}`,
       }],
     };
   },

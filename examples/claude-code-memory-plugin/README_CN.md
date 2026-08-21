@@ -60,11 +60,16 @@
 4. 在该运行时目录中运行 `npm ci --omit=dev`
 5. 写入 `install-state.json`，以便后续会话跳过重新安装
 6. MCP 启动器也可以在需要时自行引导，如果它在 `SessionStart` 之前启动
+7. 若当前目录没有 `.ovproject` 且 `ov.conf` 未设置 `agentId`，会追加一行上下文提示可以使用 `/ov-init`
+
+### 命名空间解析（每次请求，所有入口）
+
+请求使用哪个记忆命名空间由 `scripts/project-marker.mjs`（MCP 服务器内有镜像实现）决定，并通过 `X-OpenViking-Agent` 头发送：`ov.conf` 覆盖项 → 最近的 `.ovproject` → 默认共享的 `claude-code`。召回与捕获刻意共用同一个解析器——一旦不一致，记忆就会被写入召回永远不会搜索的命名空间。详见[项目级记忆隔离](#项目级记忆隔离)。
 
 ### 自动召回（透明，每轮对话）
 
 1. 用户提交消息 → `UserPromptSubmit` hook 触发
-2. `auto-recall.mjs` 从 stdin 读取 `user_prompt`
+2. `auto-recall.mjs` 从 stdin 读取 `user_prompt` 与 `cwd`，并依据 `cwd` 解析命名空间
 3. 调用 OpenViking `/api/v1/search/find` 搜索 `viking://user/memories` 和 `viking://agent/memories`
 4. 使用查询感知评分对结果排序（叶子节点增强、偏好增强、时间增强、词法重叠）
 5. 读取排名靠前的叶子记忆的完整内容
@@ -73,7 +78,7 @@
 ### 自动捕获（透明，停止时）
 
 1. Claude 完成回复 → `Stop` hook 触发
-2. `auto-capture.mjs` 从 stdin 读取 `transcript_path`
+2. `auto-capture.mjs` 从 stdin 读取 `transcript_path` 与 `cwd`，并依据 `cwd` 解析命名空间——与自动召回使用同一个解析器
 3. 解析对话记录并提取最近的对话轮次，默认只保留用户轮次
 4. 对选定的用户轮次运行捕获决策逻辑（语义模式或关键词触发）
 5. 创建 OpenViking 临时会话 → 添加消息 → 提取记忆
@@ -192,6 +197,76 @@ claude
 
 首次会话会自动准备 MCP 适配器的 Node 运行时。默认使用 `${CLAUDE_PLUGIN_DATA}/runtime`，如果 Claude 未注入 `CLAUDE_PLUGIN_DATA` 则回退到 `~/.openviking/claude-code-memory-plugin/runtime`。marketplace 安装后无需手动 `npm install`。
 
+### 6. 为项目启用独立记忆（可选，推荐）
+
+```
+/ov-init
+```
+
+不执行这一步时，本机上所有项目共享同一个记忆命名空间——在一个项目里捕获的记忆可能会在另一个项目里被召回。`/ov-init` 会先与你确认项目根目录，然后为该项目分配独立的命名空间。
+
+```
+/ov-status     # 当前目录使用哪个命名空间，以及为什么
+```
+
+详见下方[项目级记忆隔离](#项目级记忆隔离)。
+
+## 项目级记忆隔离
+
+插件默认使用全机唯一的记忆命名空间（`claude-code`）。在项目中执行 `/ov-init` 后，该项目切换到独立命名空间，项目之间互相看不到对方的记忆。用户级记忆（你的偏好、个人信息）仍然跟随你，在所有项目中可用。
+
+### 命名空间的解析顺序
+
+所有入口（自动召回、自动捕获、MCP 工具）都使用同一套解析逻辑：
+
+| # | 来源 | 结果 |
+|---|------|------|
+| 1 | `ov.conf` 中的 `claude_code.agentId` | 该固定标识，全机生效。项目级隔离被关闭——这是「逃生舱」配置 |
+| 2 | 从当前目录逐级向上查找到的最近 `.ovproject` | `cc-<slug>-<projectId>` |
+| 3 | 未找到 | `claude-code`——即原有的共享命名空间 |
+
+**没有标记文件时行为与升级前完全一致**，现有用户在执行 `/ov-init` 之前不受任何影响。
+
+### `.ovproject` 标记文件
+
+`/ov-init` 只会在项目根目录写入一个很小的文件：
+
+```json
+{ "projectId": "a1b2c3d4e5", "name": "my-app", "createdAt": "2026-01-01T00:00:00.000Z" }
+```
+
+它只是一张不透明的「身份卡」——不含任何记忆、偏好、向量或配置。所有数据仍然保存在 `~/.openviking`。
+
+- **不会被提交。** 初始化脚本会把它写入 `.git/info/exclude`（该文件本身也不会被提交），因此不会改动团队的 `.gitignore`。重新 clone、换机器或新建 git worktree 时再执行一次 `/ov-init` 即可——记忆是按机器保存的，不会随仓库流转。
+- **Monorepo：** 允许嵌套标记，最近的优先。在你希望作为记忆边界的包目录中执行 `/ov-init`。
+- **注册表：** 已注册的项目会记录在 `~/.openviking/projects.json` 中，仅作为索引方便查看。
+
+### 不会重新做向量化
+
+`/ov-init` 是 O(1) 操作：写一个文件、加一行 exclude、追加一条注册记录。它**永远不会**扫描、重建索引或重新计算 embedding。
+
+唯一可见的影响是新命名空间从**空**开始：此前在该目录捕获的记忆保存在共享命名空间下，它们依然存在，只是不再出现在这个项目里。没有任何数据被删除。
+
+### 命令
+
+| 命令 | 作用 |
+|------|------|
+| `/ov-init` | 确认项目根目录后，为项目分配独立的记忆命名空间 |
+| `/ov-status` | 显示当前目录解析到的命名空间、原因，以及服务器是否可达 |
+
+两者也可以直接调用，便于脚本化或排查问题：
+
+```bash
+node scripts/project-init.mjs --path . --name "My App"   # --force, --json
+node scripts/project-status.mjs --path . --json
+```
+
+### 生效时机
+
+自动召回与自动捕获在每次调用时解析命名空间，因此下一条消息就会使用新的标记。MCP 工具按 5 秒 TTL 重新检查——执行 `/ov-init` 后**无需重启 Claude Code**。
+
+> **会话边界：** 一个 Claude Code 会话属于一个项目。hook 依据每轮上报的目录解析命名空间，因此会话中途跨项目 `cd` 会改变后续轮次使用的命名空间。
+
 ## 配置
 
 使用与 OpenViking 服务器和 OpenClaw 插件相同的 `~/.openviking/ov.conf`。
@@ -212,7 +287,7 @@ export OPENVIKING_CONFIG_FILE="~/custom/path/ov.conf"
 
 | 字段 | 默认值 | 描述 |
 |------|-------|------|
-| `agentId` | `claude-code` | 用于记忆隔离的代理标识 |
+| `agentId` | *(未设置)* | 全机记忆命名空间覆盖项。设置后优先于所有 `.ovproject` 标记，并关闭项目级隔离；未设置时由最近的标记决定，找不到则回退到 `claude-code`——参见[项目级记忆隔离](#项目级记忆隔离) |
 | `timeoutMs` | `15000` | 召回/通用请求的 HTTP 请求超时（毫秒）|
 | `autoRecall` | `true` | 每次用户提示时启用自动召回 |
 | `recallLimit` | `6` | 每轮注入的最大记忆数 |
@@ -261,10 +336,16 @@ export OPENVIKING_CONFIG_FILE="~/custom/path/ov.conf"
 claude-code-memory-plugin/
 ├── .claude-plugin/
 │   └── plugin.json              # 插件清单
+├── commands/
+│   ├── ov-init.md               # /ov-init —— 注册当前项目
+│   └── ov-status.md             # /ov-status —— 查看当前命名空间
 ├── hooks/
 │   └── hooks.json               # SessionStart + UserPromptSubmit + Stop hooks
 ├── scripts/
 │   ├── config.mjs               # 共享配置加载器
+│   ├── project-marker.mjs       # 共享命名空间解析器（.ovproject）
+│   ├── project-init.mjs         # /ov-init 的实现
+│   ├── project-status.mjs       # /ov-status 的实现
 │   ├── runtime-common.mjs       # 共享运行时路径 + 安装状态助手
 │   ├── bootstrap-runtime.mjs    # SessionStart 运行时依赖安装器
 │   ├── start-memory-server.mjs  # 从 plugin data runtime 启动 MCP 服务器
@@ -274,11 +355,26 @@ claude-code-memory-plugin/
 │   └── memory-server.js         # 编译后的 MCP 服务器
 ├── src/
 │   └── memory-server.ts         # MCP 服务器源码
+├── __tests__/                   # node:test 测试套件（npm test）
 ├── .mcp.json                    # MCP 服务器定义
 ├── package.json
 ├── tsconfig.json
 └── README.md
 ```
+
+## 开发
+
+```bash
+npm install    # 运行时依赖 + TypeScript
+npm run build  # src/memory-server.ts → servers/memory-server.js
+npm test       # node:test 测试套件
+```
+
+测试套件不依赖任何 npm 包，也不需要运行 OpenViking 服务器：它会打桩 HTTP API，并断言各入口实际发出的 `X-OpenViking-Agent` 头——这正是决定记忆命名空间的东西。因此 `npm test` 在全新 clone、尚未 `npm install` 时即可运行。
+
+`servers/memory-server.js` 是**需要提交**的构建产物，因为 marketplace 安装会直接运行它。修改 `src/memory-server.ts` 时请在同一次提交里执行 `npm run build`。
+
+命名空间解析器刻意存在两份——`scripts/project-marker.mjs` 供 hook 使用，`src/memory-server.ts` 内镜像了同样的逻辑（编译后的 MCP 服务器需要独立运行）。两者都很小，请同步修改。
 
 ## 与 Claude Code 内置记忆的关系
 
@@ -302,6 +398,10 @@ Claude Code 有使用 `MEMORY.md` 文件的内置自动记忆系统。本插件�
 | 旧上下文被重复自动捕获 | `Stop` hook 在增量状态保存前超时 | 保持 `captureAssistantTurns=false`，提高 `Stop` hook 超时，并保持 `captureTimeoutMs` 低于该 hook 超时 |
 | Hook 超时 | 服务器慢/不可达 | 增加 `hooks/hooks.json` 中的 `Stop` hook 超时，并调整 `ov.conf` 中的 `claude_code.captureTimeoutMs` |
 | 日志太详细 | 启用了详细召回排序日志 | 正常使用时保持 `logRankingDetails=false`，使用调试脚本进行一次性检查 |
+| 其他项目的记忆不断出现 | 两个项目共用默认命名空间 | 在每个项目中执行 `/ov-init`，用 `/ov-status` 确认 |
+| 刚执行完 `/ov-init` 就召回不到记忆 | 符合预期——新命名空间从空开始 | 没有任何数据被删除；此前的记忆仍在共享命名空间下 |
+| `/ov-init` 似乎没有生效 | `ov.conf` 中设置了 `claude_code.agentId`，它优先于所有标记 | 执行 `/ov-status`，它会提示标记被覆盖；从 `ov.conf` 中删除 `agentId` |
+| 记忆被捕获但从未被召回 | 捕获与召回解析到了不同的命名空间 | 在同一目录执行 `/ov-status`，若与 `/ov-init` 的输出不一致请提 issue——该不变量由 `npm test` 覆盖 |
 
 ## 许可证
 

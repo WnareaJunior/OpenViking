@@ -311,7 +311,7 @@ async function main() {
   console.log(`  recallLimit:    ${cfg.recallLimit}`);
   console.log(`  scoreThreshold: ${cfg.scoreThreshold}`);
   console.log(`  timeoutMs:      ${cfg.timeoutMs}`);
-  console.log(`  agentId:        ${cfg.agentId}`);
+  console.log(`  agentId:        ${cfg.agentId} (${cfg.agentIdSource})`);
   console.log(`  debug:          ${cfg.debug}`);
   console.log(`  configPath:     ${C.dim}${cfg.configPath}${C.reset}`);
   console.log(`\n  Query: ${C.bold}${query}${C.reset}`);

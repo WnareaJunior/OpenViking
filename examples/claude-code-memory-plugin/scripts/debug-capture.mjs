@@ -332,7 +332,7 @@ async function main() {
   console.log(`  captureTimeoutMs: ${cfg.captureTimeoutMs}`);
   console.log(`  captureAssistant: ${cfg.captureAssistantTurns}`);
   console.log(`  debug:            ${cfg.debug}`);
-  console.log(`  agentId:          ${cfg.agentId}`);
+  console.log(`  agentId:          ${cfg.agentId} (${cfg.agentIdSource})`);
   console.log(`  timeoutMs:        ${cfg.timeoutMs}`);
 
   let allTurns;

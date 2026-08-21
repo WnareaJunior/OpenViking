@@ -1,6 +1,6 @@
 # V1 Implementation Plan — Global OpenViking for Claude Code
 
-Status: draft
+Status: **Milestone 1 shipped**; Milestones 2 and 3 not started.
 Parent spec: `explaining/local-embedding-installer-spec.md`
 Target: Claude Code subscribers, macOS + Linux. Codex, Windows, and migration
 tooling are explicitly out of V1.
@@ -65,6 +65,38 @@ Estimated size: 2–4 days.
 `auto-recall` in B does not surface it; recall in A does; a user-scope memory
 is visible in both; an unregistered third project still sees the legacy shared
 namespace and gets the `/ov-init` nudge.
+
+### M1 as shipped
+
+All of 1.1–1.8 landed in `examples/claude-code-memory-plugin` (plugin 0.2.0).
+Deviations from the plan above, all deliberate:
+
+- **Tests use `node:test`, not vitest.** The plan assumed vitest was already
+  configured; it was not (no `vitest.config.ts`, no `__tests__/`). Node's
+  built-in runner keeps the plugin dependency-free, so `npm test` works on a
+  clean checkout with no `npm install`. 47 tests in `__tests__/`.
+- **Acceptance is asserted at the HTTP boundary, not against a live server.**
+  The suite stubs the OpenViking API and asserts the `X-OpenViking-Agent`
+  header each surface sends — that header *is* the namespace selection. What
+  cannot be proven this way is the server-side tenant filter (1.6); see the
+  manual checklist below.
+- **The MCP server re-resolves on a 5s TTL instead of pinning identity at
+  startup.** Pinning would have forced a Claude Code restart after every
+  `/ov-init`. This also softens the "hook cwd vs MCP cwd drift" risk below.
+- **Added `/ov-status`** (`scripts/project-status.mjs`), not in the plan. It
+  makes the feature verifiable by a user without reading debug logs, and it
+  flags the one confusing case: a marker shadowed by `claude_code.agentId`.
+- **`bootstrap-runtime.mjs` emitted no hook output at all** before this change,
+  so 1.5 also meant giving it a stdout contract. The nudge is emitted even when
+  the runtime install fails, since it is the user's only hint `/ov-init` exists.
+
+**Still needs a real machine** (cannot be exercised in a sandbox):
+
+- [ ] 1.6 — confirm the server auto-creates an agent namespace on first write
+      with a novel `agentId`, and that its tenant filters really do make two
+      registered projects blind to each other end to end.
+- [ ] Confirm a user-scope memory (a preference) is visible from both projects.
+- [ ] Confirm the SessionStart nudge renders acceptably in a real session.
 
 ## Milestone 2 — Daemon always up
 

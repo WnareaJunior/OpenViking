@@ -125,13 +125,53 @@ What you get automatically:
 
 Tune behavior in an optional `claude_code` section of `ov.conf` (`autoRecall`, `recallLimit`, `scoreThreshold`, `autoCapture`, `captureMode`, `agentId`, …).
 
-## Step 5 — Smoke test
+## Step 5 — Give each project its own memory
+
+One local server and one embedding model serve every project on the machine.
+By default they also share **one memory namespace**, so a memory captured in
+one project can surface in another. To keep a project's memories to itself, run
+this inside it:
+
+```
+/ov-init
+```
+
+It asks you to confirm the project root, then writes a small `.ovproject`
+marker there. From that point on, memories captured in this project stay in its
+own namespace; user-scope memories (your preferences) still follow you
+everywhere.
+
+```
+/ov-status     # which namespace does this directory use, and why?
+```
+
+Things worth knowing:
+
+- **Nothing is re-embedded.** `/ov-init` writes one file. It never scans,
+  indexes, or re-embeds anything. The new namespace simply starts empty —
+  memories captured here beforehand are still stored under the shared
+  namespace, they just stop surfacing in this project. Nothing is deleted.
+- **The marker is not committed.** It is added to `.git/info/exclude`, a
+  per-clone ignore file, so your team never sees it. A fresh clone or a new
+  machine runs `/ov-init` once.
+- **Monorepos:** run `/ov-init` inside the package folder you want as the
+  boundary. The nearest marker wins.
+- **Skipping this is fine.** A project without a marker behaves exactly as it
+  did before: one shared `claude-code` namespace.
+- **Escape hatch:** setting `claude_code.agentId` in `ov.conf` pins one
+  namespace machine-wide and disables per-project isolation entirely.
+
+## Step 6 — Smoke test
 
 1. In a session: "Remember that my staging server is deploy@10.0.0.5."
 2. End the turn, start a **new** session.
 3. Ask "how do I reach staging?" — the answer should arrive with a recalled-memories system message.
 
 If recall is empty, give extraction a moment (capture runs on the `Stop` hook and extraction is asynchronous on the server), then check the logs below.
+
+To check isolation as well: run `/ov-init` in two projects, store a memory in
+one, then ask about it from the other — it should not come back, while your
+personal preferences still do.
 
 ## Troubleshooting
 
@@ -143,3 +183,6 @@ If recall is empty, give extraction a moment (capture runs on the `Stop` hook an
 | Capture times out | `Stop` hook allows 45s; keep `claude_code.captureTimeoutMs` below that, or use a smaller / faster VLM |
 | Memories extracted poorly | Small local VLMs trade quality for privacy — move up a VLM tier or switch to the hybrid variant |
 | Port 1933 in use | Change `server.port` in `ov.conf`; the plugin picks it up from the same file |
+| Memories leak between projects | Run `/ov-init` in each project, then confirm with `/ov-status` |
+| `/ov-init` seems to have no effect | `claude_code.agentId` in `ov.conf` overrides every marker — `/ov-status` flags this; remove the key |
+| Recall is empty right after `/ov-init` | Expected: the new namespace starts empty. Nothing was deleted — earlier memories remain under the shared namespace |
