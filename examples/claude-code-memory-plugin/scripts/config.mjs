@@ -13,6 +13,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
+import { resolveAgentId } from "./project-marker.mjs";
 
 const DEFAULT_CONFIG_PATH = join(homedir(), ".openviking", "ov.conf");
 
@@ -30,7 +31,13 @@ function str(val, fallback) {
   return fallback;
 }
 
-export function loadConfig() {
+/**
+ * @param {{ cwd?: string }} [opts] — project directory to resolve the
+ *   per-project agentId from. Defaults to process.cwd(). Hooks pass the
+ *   `cwd` field from their stdin JSON so resolution matches the session's
+ *   actual working directory, not the hook process's own cwd.
+ */
+export function loadConfig(opts = {}) {
   const configPath = resolvePath(
     (process.env.OPENVIKING_CONFIG_FILE || DEFAULT_CONFIG_PATH).replace(/^~/, homedir()),
   );
@@ -74,11 +81,17 @@ export function loadConfig() {
     Math.floor(num(cc.captureTimeoutMs, Math.max(timeoutMs * 2, 30000))),
   );
 
+  // Per-project memory namespace (explaining/v1-agent-handoff.md, Milestone 1).
+  const agentIdOverride = typeof cc.agentId === "string" && cc.agentId.trim() ? cc.agentId.trim() : null;
+  const resolved = resolveAgentId({ cwd: opts.cwd, ovConfOverride: agentIdOverride });
+
   return {
     configPath,
     baseUrl,
     apiKey,
-    agentId: str(cc.agentId, "claude-code"),
+    agentId: resolved.agentId,
+    agentIdSource: resolved.source,
+    agentIdOverride,
     timeoutMs,
 
     // Recall

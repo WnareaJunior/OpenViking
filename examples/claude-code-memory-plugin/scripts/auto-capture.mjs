@@ -18,6 +18,7 @@ import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { loadConfig } from "./config.mjs";
+import { resolveAgentId } from "./project-marker.mjs";
 import { createLogger } from "./debug-log.mjs";
 
 const cfg = loadConfig();
@@ -250,7 +251,18 @@ async function main() {
 
   const transcriptPath = input.transcript_path;
   const sessionId = input.session_id || "unknown";
-  log("start", { sessionId, transcriptPath });
+
+  // Re-resolve the agentId from the session's actual cwd (hook stdin), not
+  // this process's own cwd — shared with auto-recall.mjs so capture and
+  // recall always agree on the namespace (explaining/v1-agent-handoff.md,
+  // locked decision 7).
+  if (typeof input.cwd === "string" && input.cwd.trim()) {
+    const resolved = resolveAgentId({ cwd: input.cwd, ovConfOverride: cfg.agentIdOverride });
+    cfg.agentId = resolved.agentId;
+    cfg.agentIdSource = resolved.source;
+  }
+
+  log("start", { sessionId, transcriptPath, agentId: cfg.agentId, agentIdSource: cfg.agentIdSource });
 
   // Quick health check
   const health = await fetchJSON("/health");
