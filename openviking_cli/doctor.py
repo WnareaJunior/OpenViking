@@ -311,6 +311,112 @@ def check_ollama() -> tuple[bool, str, Optional[str]]:
     )
 
 
+def check_service() -> tuple[bool, str, Optional[str]]:
+    """Report whether the always-on user service is registered and running."""
+    import subprocess
+
+    from openviking_cli import service as svc
+
+    if sys.platform == "darwin":
+        if not svc.launchd_plist_path().exists():
+            return (
+                True,
+                "not installed (optional — `openviking-server service install` keeps the server always on)",
+                None,
+            )
+        result = subprocess.run(
+            ["launchctl", "list", svc.LAUNCHD_LABEL], capture_output=True, text=True, check=False
+        )
+        loaded, pid = svc.parse_launchctl_list_output(
+            result.stdout if result.returncode == 0 else ""
+        )
+        if loaded and pid is not None:
+            return True, f"launchd agent running (pid {pid})", None
+        return (
+            False,
+            "launchd agent registered but not running",
+            "openviking-server service install (re-registers and starts it)",
+        )
+
+    if sys.platform.startswith("linux"):
+        if not svc.systemd_unit_path().exists():
+            return (
+                True,
+                "not installed (optional — `openviking-server service install` keeps the server always on)",
+                None,
+            )
+        result = subprocess.run(
+            ["systemctl", "--user", "is-active", svc.SYSTEMD_UNIT_NAME],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if svc.parse_systemctl_is_active(result.stdout):
+            return True, "systemd user service running", None
+        return (
+            False,
+            "systemd user service registered but not running",
+            f"systemctl --user restart {svc.SYSTEMD_UNIT_NAME}",
+        )
+
+    return True, "not supported on this platform", None
+
+
+def _find_server_processes() -> list[tuple[int, float, float]]:
+    """Return [(pid, rss_mb, cpu_percent)] for running openviking-server processes."""
+    import subprocess
+
+    result = subprocess.run(
+        ["ps", "ax", "-o", "pid=,rss=,pcpu=,args="], capture_output=True, text=True, check=False
+    )
+    if result.returncode != 0:
+        return []
+
+    procs: list[tuple[int, float, float]] = []
+    for line in result.stdout.splitlines():
+        parts = line.strip().split(None, 3)
+        if len(parts) < 4:
+            continue
+        pid_s, rss_s, pcpu_s, args = parts
+        if "openviking-server" not in args and "openviking_cli.server_bootstrap" not in args:
+            continue
+        if str(os.getpid()) == pid_s:
+            continue
+        try:
+            procs.append((int(pid_s), int(rss_s) / 1024.0, float(pcpu_s)))
+        except ValueError:
+            continue
+    return procs
+
+
+def check_daemon_footprint() -> tuple[bool, str, Optional[str]]:
+    """Report the resident daemon's memory/CPU footprint at rest."""
+    if sys.platform == "win32":
+        return True, "not measured on Windows", None
+
+    procs = _find_server_processes()
+    if not procs:
+        return True, "server not currently running", None
+
+    total_rss = sum(rss for _, rss, _ in procs)
+    total_cpu = sum(cpu for _, _, cpu in procs)
+    pids = ", ".join(str(pid) for pid, _, _ in procs)
+    detail = f"{total_rss:.0f} MB RSS, {total_cpu:.1f}% CPU (pid {pids})"
+
+    config_path = _find_config()
+    data = _load_config_json(config_path) if config_path else None
+    if data:
+        dense = data.get("embedding", {}).get("dense", {}) or {}
+        vlm = data.get("vlm", {}) or {}
+        uses_ollama = dense.get("provider") == "ollama" or str(vlm.get("model", "")).startswith(
+            "ollama/"
+        )
+        if uses_ollama:
+            detail += " — Ollama unloads idle models after ~5 min (keep_alive), so RAM at rest stays low"
+
+    return True, detail, None
+
+
 def check_disk() -> tuple[bool, str, Optional[str]]:
     """Check free disk space in the workspace directory."""
     config_path = _find_config()
@@ -350,8 +456,24 @@ _CHECKS = [
     ("Embedding", check_embedding),
     ("VLM", check_vlm),
     ("Ollama", check_ollama),
+    ("Service", check_service),
+    ("Daemon", check_daemon_footprint),
     ("Disk", check_disk),
 ]
+
+
+def _print_active_embedding_banner() -> None:
+    """Prominently report the machine-wide embedding model (one model serves all projects)."""
+    config_path = _find_config()
+    data = _load_config_json(config_path) if config_path else None
+    if not data:
+        return
+    dense = data.get("embedding", {}).get("dense", {}) or {}
+    provider = dense.get("provider")
+    model = dense.get("model")
+    if provider and model:
+        print(f"  Active embedding model: {provider}/{model}")
+        print(f"  {_dim('One embedding model serves every project on this machine — changing it later requires re-embedding stored memories.')}\n")
 
 
 def run_doctor() -> int:
@@ -360,6 +482,11 @@ def run_doctor() -> int:
     Returns 0 if all checks pass, 1 otherwise.
     """
     print("\nOpenViking Doctor\n")
+
+    try:
+        _print_active_embedding_banner()
+    except Exception:
+        pass
 
     failed = 0
     max_label = max(len(label) for label, _ in _CHECKS)

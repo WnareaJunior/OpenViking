@@ -10,8 +10,8 @@ The real bootstrap logic stays in ``openviking.server.bootstrap``; we just
 pre-parse ``--config`` and set the environment variable before that module
 is ever imported.
 
-Subcommands ``init`` and ``doctor`` are handled here directly (they don't
-need a running server).
+Subcommands ``init``, ``doctor``, and ``service`` are handled here directly
+(they don't need a running server).
 """
 
 import os
@@ -50,6 +50,12 @@ def main():
 
         with bind_log_execution_trace():
             sys.exit(doctor_main())
+
+    if len(sys.argv) > 1 and sys.argv[1] == "service":
+        from openviking_cli.service import main as service_main
+
+        with bind_log_execution_trace():
+            sys.exit(service_main())
 
     from openviking.server.bootstrap import main as _real_main
 

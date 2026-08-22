@@ -7,6 +7,7 @@ import {
   getRuntimePaths,
 } from "./runtime-common.mjs";
 import { resolveAgentId } from "./project-marker.mjs";
+import { ensureServerRunning } from "./server-launcher.mjs";
 
 async function readStdin() {
   try {
@@ -22,15 +23,42 @@ async function readStdin() {
 // Deliberately lenient — unlike config.mjs's loadConfig(), this never exits
 // the process. Bootstrap must not fail a session just because ov.conf is
 // missing or not set up yet.
-function readAgentIdOverrideLeniently() {
+function readOvConfLeniently() {
   try {
     const configPath = (process.env.OPENVIKING_CONFIG_FILE || join(homedir(), ".openviking", "ov.conf"))
       .replace(/^~/, homedir());
-    const file = JSON.parse(readFileSync(configPath, "utf-8"));
-    const val = file?.claude_code?.agentId;
-    return typeof val === "string" && val.trim() ? val.trim() : null;
+    return JSON.parse(readFileSync(configPath, "utf-8"));
   } catch {
     return null;
+  }
+}
+
+function readAgentIdOverrideLeniently() {
+  const val = readOvConfLeniently()?.claude_code?.agentId;
+  return typeof val === "string" && val.trim() ? val.trim() : null;
+}
+
+// Lazy-start fallback: if ov.conf exists but the server isn't answering,
+// spawn it detached so recall works in this session even when the user
+// hasn't registered the launchd/systemd service.
+async function maybeLazyStartServer() {
+  const conf = readOvConfLeniently();
+  if (!conf) return; // Not configured yet — nothing to start.
+
+  const server = conf.server || {};
+  const host = (typeof server.host === "string" && server.host.trim() ? server.host.trim() : "127.0.0.1")
+    .replace("0.0.0.0", "127.0.0.1");
+  const port = Number.isFinite(Number(server.port)) ? Math.floor(Number(server.port)) : 1933;
+  const baseUrl = `http://${host}:${port}`;
+
+  const result = await ensureServerRunning({ baseUrl });
+  if (result.status === "failed") {
+    process.stderr.write(
+      `[openviking-memory] OpenViking server is not running and lazy start failed: ${result.detail}. ` +
+        `Start it manually with \`openviking-server\` or register the service: \`openviking-server service install\`.\n`,
+    );
+  } else if (result.status === "started") {
+    process.stderr.write("[openviking-memory] Started OpenViking server for this session.\n");
   }
 }
 
@@ -58,6 +86,14 @@ async function main() {
   } catch (err) {
     process.stderr.write(
       `[openviking-memory] Failed to prepare MCP runtime dependencies: ${err instanceof Error ? err.message : String(err)}\n`,
+    );
+  }
+
+  try {
+    await maybeLazyStartServer();
+  } catch (err) {
+    process.stderr.write(
+      `[openviking-memory] Server lazy-start check failed: ${err instanceof Error ? err.message : String(err)}\n`,
     );
   }
 
