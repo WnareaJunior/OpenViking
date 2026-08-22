@@ -1189,9 +1189,90 @@ def run_init() -> int:
     return 0
 
 
-def main() -> int:
+_INIT_USAGE = """Usage: openviking-server init [--profile <name>] [--yes] [--dry-run]
+
+  With no arguments this runs the interactive wizard.
+
+  --profile <name>  Skip every question and set up a known-good configuration.
+                    The embedding and language models are chosen from this
+                    machine's RAM, Ollama is installed if missing, and
+                    OpenViking is registered to start at login.
+  --yes             Never prompt; fail with one actionable message instead.
+  --dry-run         Print the planned actions and resulting ov.conf, change
+                    nothing.
+  --no-service      Do not register the background service.
+
+Profiles:
+{profiles}
+"""
+
+
+def _render_init_usage() -> str:
+    from openviking_cli.profiles import PROFILES  # noqa: PLC0415
+
+    width = max(len(p.name) for p in PROFILES)
+    lines = "\n".join(f"  {p.name.ljust(width)}  {p.summary}" for p in PROFILES)
+    return _INIT_USAGE.format(profiles=lines)
+
+
+def _parse_init_args(argv: list[str]) -> dict[str, Any]:
+    """Parse ``init`` flags. ``--config`` was already consumed by the bootstrap."""
+    parsed: dict[str, Any] = {
+        "profile": None,
+        "yes": False,
+        "dry_run": False,
+        "no_service": False,
+        "help": False,
+    }
+    skip_next = False
+    for i, arg in enumerate(argv):
+        if skip_next:
+            skip_next = False
+            continue
+        if arg == "--config":
+            skip_next = True
+        elif arg.startswith("--config="):
+            continue
+        elif arg == "--profile":
+            parsed["profile"] = argv[i + 1] if i + 1 < len(argv) else ""
+            skip_next = True
+        elif arg.startswith("--profile="):
+            parsed["profile"] = arg.split("=", 1)[1]
+        elif arg in {"--yes", "-y"}:
+            parsed["yes"] = True
+        elif arg == "--dry-run":
+            parsed["dry_run"] = True
+        elif arg == "--no-service":
+            parsed["no_service"] = True
+        elif arg in {"-h", "--help"}:
+            parsed["help"] = True
+    return parsed
+
+
+def main(argv: list[str] | None = None) -> int:
     """Entry point for ``openviking-server init``."""
+    args = _parse_init_args(list(argv if argv is not None else sys.argv[2:]))
+
+    if args["help"]:
+        print(_render_init_usage())
+        return 0
+
     try:
+        if args["profile"] is not None:
+            from openviking_cli.profiles import resolve_and_run  # noqa: PLC0415
+
+            if not args["profile"]:
+                print(f"\n  {_red('--profile needs a name.')}")
+                print(_render_init_usage())
+                return 2
+
+            return resolve_and_run(
+                args["profile"],
+                assume_yes=args["yes"],
+                dry_run=args["dry_run"],
+                skip_service=args["no_service"],
+            )
+
         return run_init()
     except KeyboardInterrupt:
         print("\n\n  Setup cancelled.\n")

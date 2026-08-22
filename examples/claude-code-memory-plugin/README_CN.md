@@ -106,6 +106,25 @@ MCP 服务器提供工具，用于 Claude 或用户需要显式记忆操作时�
 
 ## 快速开始
 
+### 一条命令版
+
+```bash
+curl -fsSL https://openviking.ai/install.sh | sh -s -- --profile claude-code
+```
+
+这条命令会：安装 OpenViking；如果没有 Ollama 就装上；根据本机内存自动挑选 embedding 与语言模型并拉取；写入 `ov.conf`；把 OpenViking 注册为开机自启的后台服务。全程不需要你回答任何问题，结束时会打印安装本插件所需的两条 Claude Code 命令。
+
+然后在 Claude Code 中：
+
+```
+/plugin marketplace add Castor6/openviking-plugins
+/plugin install claude-code-memory-plugin@openviking-plugin
+/ov-init                # 在每个需要独立记忆的项目中执行一次
+```
+
+已经装好 OpenViking 了？直接执行 `openviking-server init --profile claude-code --yes`。
+想自己挑模型？继续看下面的手动步骤。
+
 ### 1. 安装 OpenViking
 
 ```bash
@@ -176,11 +195,20 @@ vim ~/.openviking/ov.conf
 }
 ```
 
-### 3. 启动 OpenViking
+### 3. 让 OpenViking 在后台常驻
 
 ```bash
-openviking-server
+openviking-server service install
 ```
+
+把 OpenViking 注册为开机自启、崩溃自动重启的服务——macOS 上是 launchd user agent，Linux 上是 systemd user unit，都**不需要 root**。Windows 上会打印对应的计划任务命令，但不会自动注册。
+
+```bash
+openviking-server service status     # 是否已注册？是否在运行？是否可访问？
+openviking-server service restart    # 修改 ov.conf 后执行
+```
+
+跳过这一步也可以：插件会在会话开始、发现服务器没运行时自行启动它（见[服务器自动启动](#服务器自动启动)）。但那样重启机器后的第一个会话需要等待服务器启动。
 
 ### 4. 安装插件
 
@@ -210,6 +238,27 @@ claude
 ```
 
 详见下方[项目级记忆隔离](#项目级记忆隔离)。
+
+## 服务器自动启动
+
+插件需要一个正在运行的 OpenViking 服务器。推荐的方式是用
+`openviking-server service install` 注册一个全机唯一的后台守护进程——开机自启、崩溃自动重启，供所有项目和所有 Agent 共用。
+
+`SessionStart` 时插件会对该服务器做一次健康检查。正常情况下（服务已在运行）这只是一次 HTTP 请求，插件不会输出任何内容。如果服务器**没有运行**——没装过服务、崩溃次数超过重启上限，或者你在 Windows 上——插件会为本次会话把它启动起来并告知你，同时提示用 `service install` 一劳永逸地解决。
+
+两个机制保证这一过程是安全的：
+
+- **锁文件**（`~/.openviking/server-start.lock`）：同时打开十个会话只会启动一个服务器，而不是十个。抢锁失败的会话会等待赢家启动完成，而不是继续竞争。进程被强杀留下的锁在 2 分钟后失效。
+- **detached 启动**：服务器不会随启动它的 hook 一起退出。
+
+自动启动的服务器输出写入 `~/.openviking/logs/server.autostart.log`。
+
+启动失败**永远不会**阻塞会话：插件会说明本次会话记忆功能不可用，然后让会话正常继续。
+
+| ov.conf 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `claude_code.autoStartServer` | `true` | 设为 `false` 则不再从 hook 启动服务器（自行管理服务器时使用） |
+| `claude_code.serverCommand` | `openviking-server` | 自动启动使用的可执行文件名（不在 PATH 中或名称不同时配置） |
 
 ## 项目级记忆隔离
 
@@ -392,7 +441,10 @@ Claude Code 有使用 `MEMORY.md` 文件的内置自动记忆系统。本插件�
 
 | 症状 | 原因 | 解决方案 |
 |------|------|---------|
-| 未召回记忆 | 服务器未运行 | 启动 OpenViking 服务器 |
+| 未召回记忆 | 服务器未运行 | 先 `openviking-server service status`，再 `openviking-server service install` |
+| 记忆能用，但重启机器后失效 | 从未注册后台服务 | `openviking-server service install` |
+| 每次会话都提示服务器是被临时启动的 | 插件每次都在走自动启动兜底 | 注册后台服务，让它一直在运行 |
+| 会话启动时卡住约 45 秒 | 自动启动在等一个始终起不来的服务器 | 查看 `~/.openviking/logs/server.autostart.log`，并执行 `openviking-server doctor` |
 | 自动捕获提取 0 条 | API key / model 错误 | 检查 `ov.conf` embedding 配置 |
 | MCP 工具不可用 | 首次运行时安装失败 | 启动新 Claude 会话重试引导，检查 SessionStart stderr 查看 npm 失败原因 |
 | 旧上下文被重复自动捕获 | `Stop` hook 在增量状态保存前超时 | 保持 `captureAssistantTurns=false`，提高 `Stop` hook 超时，并保持 `captureTimeoutMs` 低于该 hook 超时 |

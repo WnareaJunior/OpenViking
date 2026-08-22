@@ -63,7 +63,8 @@ into the plugin source tree.
 4. Runs `npm ci --omit=dev` in that runtime directory
 5. Writes `install-state.json` so later sessions can skip reinstall
 6. MCP launcher can also bootstrap on demand if it starts before `SessionStart`
-7. If the directory has no `.ovproject` and `ov.conf` sets no `agentId`, it adds one line of context suggesting `/ov-init`
+7. Health-checks the OpenViking server and starts it if it is down (see [Server Autostart](#server-autostart))
+8. If the directory has no `.ovproject` and `ov.conf` sets no `agentId`, it adds one line of context suggesting `/ov-init`
 
 ### Namespace Resolution (every request, on every surface)
 
@@ -113,6 +114,28 @@ The MCP server provides tools for when Claude or the user needs explicit memory 
 | JS runtime deps | Bundled in plugin process | Installed on first `SessionStart` into `${CLAUDE_PLUGIN_DATA}` or `~/.openviking/claude-code-memory-plugin` |
 
 ## Quick Start
+
+### The short version
+
+```bash
+curl -fsSL https://openviking.ai/install.sh | sh -s -- --profile claude-code
+```
+
+One command: installs OpenViking, installs Ollama if missing, picks the
+embedding and language models from your machine's RAM, pulls them, writes
+`ov.conf`, and registers OpenViking to start at login. It asks nothing, and
+prints the two Claude Code commands to install this plugin when it's done.
+
+Then, in Claude Code:
+
+```
+/plugin marketplace add Castor6/openviking-plugins
+/plugin install claude-code-memory-plugin@openviking-plugin
+/ov-init                # in each project you want private memories for
+```
+
+Already have OpenViking? `openviking-server init --profile claude-code --yes`.
+Want to choose the models yourself? The manual path is below.
 
 ### 1. Install OpenViking
 
@@ -184,11 +207,24 @@ Optionally add a `claude_code` section for plugin-specific overrides:
 }
 ```
 
-### 3. Start OpenViking
+### 3. Run OpenViking in the Background
 
 ```bash
-openviking-server
+openviking-server service install
 ```
+
+Registers OpenViking to start at login and restart on crash — a launchd user
+agent on macOS, a systemd user unit on Linux, neither needing root. On Windows
+it prints the Task Scheduler equivalent instead of registering anything.
+
+```bash
+openviking-server service status     # registered? running? answering?
+openviking-server service restart    # after editing ov.conf
+```
+
+If you skip this, the plugin starts the server itself when a session begins and
+finds it down — see [Server Autostart](#server-autostart). That works, but the
+first session after a reboot waits for startup.
 
 ### 4. Install Plugin
 
@@ -223,6 +259,36 @@ you, then gives the project a private namespace.
 ```
 
 See [Per-Project Memory](#per-project-memory) below.
+
+## Server Autostart
+
+The plugin needs an OpenViking server. The intended arrangement is one
+machine-wide daemon registered with `openviking-server service install` —
+started at login, restarted on crash, shared by every project and every agent.
+
+On `SessionStart` the plugin health-checks that server. If it is up (the normal
+case) this costs one HTTP request and the plugin says nothing. If it is **down**
+— the service was never installed, it crash-looped past its restart limit, or
+you're on Windows — the plugin starts it for this session and tells you so,
+pointing at `service install` for a permanent fix.
+
+Two things keep that safe:
+
+- **A lockfile** at `~/.openviking/server-start.lock`, so ten sessions opening
+  at once start one server rather than ten. Losing the race means waiting for
+  the winner's server, not racing it. A lock left by a killed process goes
+  stale after 2 minutes.
+- **A detached spawn**, so the server outlives the hook that started it.
+
+The autostarted server's output goes to `~/.openviking/logs/server.autostart.log`.
+
+Failures never block a session. If the server can't be started, the plugin says
+memory is inactive for this session and the session proceeds without it.
+
+| ov.conf key | Default | Description |
+|---|---|---|
+| `claude_code.autoStartServer` | `true` | Set `false` to never start the server from a hook — useful if you manage it yourself |
+| `claude_code.serverCommand` | `openviking-server` | Executable used for autostart, if it isn't on PATH under that name |
 
 ## Per-Project Memory
 
@@ -331,6 +397,8 @@ export OPENVIKING_CONFIG_FILE="~/custom/path/ov.conf"
 | `captureMaxLength` | `24000` | Max text length for capture |
 | `captureTimeoutMs` | `30000` | HTTP request timeout for auto-capture requests (ms) |
 | `captureAssistantTurns` | `false` | Include assistant turns in auto-capture input; default is user-only capture |
+| `autoStartServer` | `true` | Start OpenViking from the SessionStart hook when it is down — see [Server Autostart](#server-autostart) |
+| `serverCommand` | `openviking-server` | Executable used for autostart |
 
 ## Hook Timeouts
 
@@ -375,6 +443,7 @@ claude-code-memory-plugin/
 │   └── hooks.json               # SessionStart + UserPromptSubmit + Stop hooks
 ├── scripts/
 │   ├── config.mjs               # Shared config loader
+│   ├── server-lifecycle.mjs     # Health check + locked, detached autostart
 │   ├── project-marker.mjs       # Shared namespace resolver (.ovproject)
 │   ├── project-init.mjs         # /ov-init implementation
 │   ├── project-status.mjs       # /ov-status implementation
@@ -431,7 +500,10 @@ Claude Code has a built-in auto-memory system using `MEMORY.md` files. This plug
 
 | Symptom | Cause | Solution |
 |---------|-------|----------|
-| No memories recalled | Server not running | Start OpenViking server |
+| No memories recalled | Server not running | `openviking-server service status`, then `openviking-server service install` |
+| Memory works, but not after a reboot | The background service was never registered | `openviking-server service install` |
+| Every session reports the server had to be started | The plugin is falling back to autostart each time | Register the service so it is already up |
+| Sessions hang for ~45s at start | Autostart is waiting on a server that never becomes ready | Check `~/.openviking/logs/server.autostart.log`; run `openviking-server doctor` |
 | Auto-capture extracts 0 | Wrong API key / model | Check `ov.conf` embedding config |
 | MCP tools not available | First-run runtime install failed | Start a new Claude session to retry bootstrap and inspect SessionStart stderr for the npm failure |
 | Repeated auto-capture of old context | `Stop` hook timed out before incremental state was saved | Keep `captureAssistantTurns=false`, raise the `Stop` hook timeout, and keep `captureTimeoutMs` below that hook timeout |

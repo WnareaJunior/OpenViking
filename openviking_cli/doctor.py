@@ -38,6 +38,10 @@ def _yellow(text: str) -> str:
     return f"\033[33m{text}\033[0m" if _USE_COLOR else text
 
 
+def _bold(text: str) -> str:
+    return f"\033[1m{text}\033[0m" if _USE_COLOR else text
+
+
 def _dim(text: str) -> str:
     return f"\033[2m{text}\033[0m" if _USE_COLOR else text
 
@@ -311,6 +315,61 @@ def check_ollama() -> tuple[bool, str, Optional[str]]:
     )
 
 
+def check_service() -> tuple[bool, str, Optional[str]]:
+    """Is OpenViking running in the background, and is it answering?
+
+    This is the check that decides whether memory works at all without the
+    user doing anything, so it reports the endpoint's real health, not just
+    whether a unit file exists.
+    """
+    from openviking_cli.service import get_status  # noqa: PLC0415
+
+    try:
+        status = get_status()
+    except Exception as exc:  # noqa: BLE001
+        return False, f"Cannot check ({type(exc).__name__}: {exc})", None
+
+    endpoint = status.base_url or "unknown endpoint"
+
+    if not status.supported:
+        if status.healthy:
+            return True, f"running at {endpoint} (no service supervisor on this platform)", None
+        return (
+            False,
+            f"not running at {endpoint}; no service supervisor on {sys.platform}",
+            "Start it manually: openviking-server\n"
+            "(the Claude Code plugin also starts it on demand)",
+        )
+
+    if not status.installed:
+        if status.healthy:
+            return (
+                True,
+                f"running at {endpoint}, but not registered to start at login",
+                "Make it permanent: openviking-server service install",
+            )
+        return (
+            False,
+            f"not installed and not running ({endpoint} unreachable)",
+            "openviking-server service install",
+        )
+
+    if status.healthy:
+        return True, f"{status.backend}: {status.detail}, answering at {endpoint}", None
+
+    return (
+        False,
+        f"{status.backend}: registered but {endpoint} is unreachable ({status.detail})",
+        f"Check {log_dir_hint()}, then: openviking-server service restart",
+    )
+
+
+def log_dir_hint() -> str:
+    from openviking_cli.service import log_dir  # noqa: PLC0415
+
+    return str(log_dir() / "server.err.log")
+
+
 def check_disk() -> tuple[bool, str, Optional[str]]:
     """Check free disk space in the workspace directory."""
     config_path = _find_config()
@@ -350,8 +409,39 @@ _CHECKS = [
     ("Embedding", check_embedding),
     ("VLM", check_vlm),
     ("Ollama", check_ollama),
+    ("Service", check_service),
     ("Disk", check_disk),
 ]
+
+
+def _print_machine_summary() -> None:
+    """One embedding model serves every project and agent on this machine.
+
+    Worth stating up front, because switching it later invalidates existing
+    vectors — this is the one setup decision with a real cost to changing.
+    """
+    config_path = _find_config()
+    data = _load_config_json(config_path) if config_path else None
+    if not data:
+        return
+
+    dense = (data.get("embedding") or {}).get("dense") or {}
+    provider = dense.get("provider", "local")
+    model = dense.get("model", "")
+    if not model:
+        return
+
+    print(f"  Embedding model: {_bold(f'{provider}/{model}')}")
+    print(f"  {_dim('This one model serves every project and every agent on this machine.')}")
+    print(f"  {_dim('Changing it later means existing memories can no longer be searched — they')}")
+    print(f"  {_dim('were embedded with the old model. Pick once.')}")
+
+    if provider == "ollama":
+        print(
+            f"  {_dim('Ollama unloads idle models from RAM after ~5 minutes, so the daemon costs')}"
+        )
+        print(f"  {_dim('little at rest; the first recall after an idle period is slower.')}")
+    print()
 
 
 def run_doctor() -> int:
@@ -360,6 +450,8 @@ def run_doctor() -> int:
     Returns 0 if all checks pass, 1 otherwise.
     """
     print("\nOpenViking Doctor\n")
+
+    _print_machine_summary()
 
     failed = 0
     max_label = max(len(label) for label, _ in _CHECKS)

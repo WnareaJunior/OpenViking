@@ -18,6 +18,38 @@ Claude Code
                              └── vlm: ollama/qwen3.5:2b (via litellm)
 ```
 
+## The short version
+
+```bash
+curl -fsSL https://openviking.ai/install.sh | sh -s -- --profile claude-code
+```
+
+That installs OpenViking, installs Ollama if you don't have it, picks the
+embedding and language models from your machine's RAM, pulls them, writes
+`ov.conf`, and registers OpenViking to start at login and restart on crash.
+It asks you nothing. When it finishes it prints the two Claude Code commands
+that install the plugin.
+
+Prefer to see what it would do first:
+
+```bash
+curl -fsSL https://openviking.ai/install.sh | sh -s -- --profile claude-code --dry-run
+```
+
+Already have OpenViking installed? Skip the script:
+
+```bash
+openviking-server init --profile claude-code --yes
+```
+
+| Profile | What you get |
+|---|---|
+| `claude-code` | Fully local. Ollama serves embedding + VLM. No API key, nothing leaves the machine. |
+| `claude-code-hybrid` | Local embedding, cloud VLM for better memory extraction. Needs `OPENVIKING_VLM_API_KEY`. |
+
+Everything below is the same thing done by hand — read it if you want to choose
+the models yourself, or if the profile made a call you disagree with.
+
 ## Prerequisites
 
 - Python 3.10+
@@ -94,15 +126,48 @@ The generated config looks like:
 
 > **Pick your embedding model once.** The vector dimension is baked into the index. Switching models (or dimensions) later means your existing memories must be re-embedded/re-imported.
 
-## Step 3 — Validate and start
+## Step 3 — Validate, and make it run by itself
 
 ```bash
 openviking-server doctor
-openviking-server
-curl http://localhost:1933/health
 ```
 
-Keep the server running while you use Claude Code (or register it as a login service — see the deployment guide).
+`doctor` opens with the embedding model in use and reports a **Service** check —
+whether OpenViking is registered to run in the background and whether it is
+actually answering.
+
+Register it so you never think about starting it again:
+
+```bash
+openviking-server service install
+```
+
+- **macOS** — a launchd user agent (`~/Library/LaunchAgents/ai.openviking.server.plist`),
+  `RunAtLoad` + `KeepAlive`: starts at login, restarts if it dies.
+- **Linux** — a systemd user unit (`~/.config/systemd/user/openviking-server.service`),
+  `Restart=on-failure`. Run `sudo loginctl enable-linger $USER` if you want it to
+  survive logout.
+- **Windows** — prints the Task Scheduler equivalent; nothing is registered for you.
+
+Neither needs root.
+
+```bash
+openviking-server service status     # registered? running? answering?
+openviking-server service restart    # after editing ov.conf
+openviking-server service uninstall  # deregister (memories are untouched)
+```
+
+Logs are in `~/.openviking/logs/`.
+
+**If you skip this**, the Claude Code plugin starts the server itself on session
+start when it finds it down, and tells you it did. That is a fallback, not the
+intended setup: the first session after a reboot then waits for the server to
+come up. `service install` avoids that.
+
+> **Idle cost.** The daemon itself is small. Ollama unloads idle models from RAM
+> after about 5 minutes, so between sessions you are paying for a mostly-idle
+> Python process — the first recall after an idle period is slower while the
+> model reloads.
 
 ## Step 4 — Install the Claude Code plugin
 
@@ -178,6 +243,11 @@ personal preferences still do.
 | Symptom | Fix |
 |---|---|
 | `doctor` fails on embedding or VLM | Ollama not running (`ollama serve`) or model not pulled (`ollama pull <model>`) |
+| `doctor` fails the Service check | `openviking-server service install`, then `openviking-server service status` |
+| Server dies and stays dead | Registered but crash-looping. Check `~/.openviking/logs/server.err.log`, then `openviking-server service restart` |
+| Memory works, but not after a reboot | The service was never registered — `openviking-server service install` |
+| Every session says "OpenViking was not running, so it was started" | Same: the plugin is falling back to starting it. Register the service |
+| `install.sh` says `openviking-server` is not on PATH | Add `$HOME/.local/bin` to PATH, or open a new terminal and re-run |
 | Hooks seem to do nothing | Enable `claude_code.debug` or `OPENVIKING_DEBUG=1`, then check `~/.openviking/logs/cc-hooks.log` |
 | Recall slow / prompt submission lags | `UserPromptSubmit` hook has an 8s budget; lower `recallLimit` or use a smaller embedding model |
 | Capture times out | `Stop` hook allows 45s; keep `claude_code.captureTimeoutMs` below that, or use a smaller / faster VLM |

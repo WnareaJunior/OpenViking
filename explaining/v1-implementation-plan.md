@@ -1,6 +1,7 @@
 # V1 Implementation Plan — Global OpenViking for Claude Code
 
-Status: **Milestone 1 shipped**; Milestones 2 and 3 not started.
+Status: **Milestones 1, 2 and 3 shipped.** What remains is verification that
+needs real hardware — see the checklists under each milestone.
 Parent spec: `explaining/local-embedding-installer-spec.md`
 Target: Claude Code subscribers, macOS + Linux. Codex, Windows, and migration
 tooling are explicitly out of V1.
@@ -113,6 +114,48 @@ Estimated size: 2–3 days.
 `claude`, ask something that triggers recall — it works with no manual server
 start.
 
+### M2 as shipped
+
+- `openviking_cli/service.py` — `install | uninstall | status | start | stop |
+  restart`, wired into `server_bootstrap.py`. launchd user agent on macOS,
+  systemd user unit on Linux, Task Scheduler instructions on Windows. No root
+  on any of them.
+- `examples/claude-code-memory-plugin/scripts/server-lifecycle.mjs` — health
+  probe, `O_EXCL` lockfile with a 2-minute staleness break, detached spawn,
+  readiness poll. Wired into `bootstrap-runtime.mjs` with a 45s budget inside
+  the 120s SessionStart timeout.
+- `doctor` — a `Service` check (registered / running / actually answering) and
+  a header naming the active embedding model, why it is a one-time choice, and
+  Ollama's idle-unload behavior.
+
+Deviations and additions:
+
+- **`ExecStart` resolves the executable at install time**, falling back to
+  `<python> -m openviking_cli.server_bootstrap`. Supervisors run with a minimal
+  PATH, so a bare `openviking-server` would not resolve at boot. The generated
+  PATH also includes `/opt/homebrew/bin`, or the server cannot find `ollama`
+  under launchd.
+- **`StartLimitIntervalSec` / `StartLimitBurst` are in `[Unit]`, not
+  `[Service]`** — systemd ≥ 230 ignores them in `[Service]`.
+- **`start`/`stop`/`restart` were added** beyond the specified three verbs.
+  `restart` is needed after any `ov.conf` edit, which is common enough to
+  deserve a verb.
+- **A real bug the tests caught:** `spawn()` reports a missing executable via an
+  async `error` event, and an unhandled one kills the process. Unfixed, a user
+  without `openviking-server` on PATH could not start a Claude Code session at
+  all. `spawnServer` now captures it and `ensureServerRunning` fails fast on it
+  instead of waiting out the timeout.
+
+**Still needs a real machine:**
+
+- [ ] macOS: `service install`, reboot, confirm recall works with no manual start.
+- [ ] Linux: same, plus the logout case with and without `loginctl enable-linger`.
+- [ ] Confirm launchd `KeepAlive` and systemd `Restart=on-failure` actually
+      revive a killed server (`kill -9` the pid, watch it come back).
+- [ ] 2.4 — measure real idle RSS/CPU and put the numbers in the docs. The
+      Ollama `keep_alive` claim is currently cited from Ollama's documented
+      default, not measured.
+
 ## Milestone 3 — One-command install (claude-code profile)
 
 Estimated size: 3–5 days.
@@ -128,12 +171,51 @@ Estimated size: 3–5 days.
 `install.sh --profile claude-code`, one plugin install, `/ov-init`, and the
 M1/M2 acceptance scenarios pass end to end.
 
+### M3 as shipped
+
+- `openviking_cli/profiles.py` — `claude-code` (fully local),
+  `claude-code-hybrid` (local embedding + cloud VLM), `codex`. A profile picks
+  models via the wizard's own `_get_recommended_indices` and
+  `EMBEDDING_PRESETS` / `VLM_PRESETS`, so a profile and a hand-run wizard never
+  disagree about the same machine. A test pins that.
+- `openviking-server init --profile <name> [--yes] [--dry-run] [--no-service]`,
+  parsed in `setup_wizard.main`. `--dry-run` prints numbered actions plus the
+  resulting `ov.conf` with secrets redacted, and touches nothing.
+- `scripts/install.sh` — POSIX sh: ensure `uv`, `uv tool install --force
+  openviking`, hand off to `init --profile … --yes`. Handles `~/.local/bin` not
+  being on PATH yet.
+
+Deviations and additions:
+
+- **Profiles always bind `127.0.0.1`** and never write a `root_api_key`. A
+  profile has no way to invent a credential, and a machine-local daemon has no
+  reason to listen wider.
+- **The hybrid profile reads its key from `OPENVIKING_VLM_API_KEY`**, so
+  `--yes` stays genuinely non-interactive. Without it, `--yes` fails with one
+  message naming both the env var and the no-key alternative.
+- **A failed model pull does not fail the run** — the config is still written
+  and the user is told to `ollama pull` later. A flaky download should not mean
+  redoing the whole setup.
+- **`--yes` installs Ollama without asking.** A profile that stopped to ask
+  would defeat its own purpose; the action is local and reversible.
+- **`codex` profile added** — the spec deferred a Codex installer over the
+  English GGUF preset gap, but the Ollama path has no such gap, so it is the
+  same profile under a name Codex users will look for.
+
+**Still needs a real machine:**
+
+- [ ] Run `install.sh` end to end on a clean macOS and a clean Linux box
+      (nothing here exercises the real `uv` or Ollama install path).
+- [ ] Confirm the printed `/plugin marketplace add` commands are current.
+- [ ] `install.sh` needs hosting at `https://openviking.ai/install.sh` before
+      the documented curl one-liner works.
+
 ---
 
 ## Explicitly deferred (post-V1)
 
-- **Codex profile installer** (spec gaps 1, 3 — the English GGUF preset is not
-  blocking V1 because the claude-code profile defaults to Ollama).
+- ~~**Codex profile installer**~~ — shipped as the `codex` profile; it is the
+  fully-local Ollama path, which never needed the English GGUF preset.
 - **Migration/split tool** for data accumulated in the legacy shared
   `"claude-code"` namespace (spec open question 6). V1 stance: legacy data
   stays where it is and remains reachable in unregistered dirs; registered
